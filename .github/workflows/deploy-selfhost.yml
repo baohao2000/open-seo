@@ -154,7 +154,7 @@ jobs:
           verify_existing_resources
 
           plan_file="$RUNNER_TEMP/selfhost-plan.txt"
-          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --dry-run --no-input | tee "$plan_file"
+          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --dry-run | tee "$plan_file"
           if grep -Eq '^[[:space:]]*(\+|±|-)[[:space:]]' "$plan_file"; then
             echo "::error::Plan includes a create, replacement, or deletion. Nothing was applied; review the plan and existing Alchemy state."
             exit 1
@@ -175,7 +175,7 @@ jobs:
             exit 0
           fi
 
-          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --yes --no-input
+          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --yes
           verify_existing_resources
 
           url=https://open-seo-selfhost.baohao2000.workers.dev
