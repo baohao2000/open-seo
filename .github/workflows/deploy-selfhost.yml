@@ -1,0 +1,188 @@
+name: Deploy Cloudflare self-host
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published stable release tag from every-app/open-seo"
+        required: true
+        type: string
+        default: v0.1.32
+      apply:
+        description: "Apply after the plan passes the safety checks"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-seo-selfhost-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'baohao2000/open-seo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AUTH_MODE: password
+      DATABASE_PROVIDER: d1
+      OPENSEO_TELEMETRY_DISABLED: ${{ vars.OPENSEO_TELEMETRY_DISABLED }}
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Validate official stable release
+        id: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Choose a stable vMAJOR.MINOR.PATCH release tag."
+            exit 1
+          fi
+
+          release=$(gh api "repos/every-app/open-seo/releases/tags/$RELEASE_TAG")
+          if [[ $(jq -r .tag_name <<<"$release") != "$RELEASE_TAG" || \
+                $(jq -r .draft <<<"$release") != false || \
+                $(jq -r .prerelease <<<"$release") != false ]]; then
+            echo "::error::The selected tag is not a published stable release in every-app/open-seo."
+            exit 1
+          fi
+
+          ref=$(gh api "repos/every-app/open-seo/git/ref/tags/$RELEASE_TAG")
+          object_type=$(jq -r .object.type <<<"$ref")
+          object_sha=$(jq -r .object.sha <<<"$ref")
+          while [[ "$object_type" == tag ]]; do
+            tag_object=$(gh api "repos/every-app/open-seo/git/tags/$object_sha")
+            object_type=$(jq -r .object.type <<<"$tag_object")
+            object_sha=$(jq -r .object.sha <<<"$tag_object")
+          done
+          if [[ "$object_type" != commit || ! "$object_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The official release tag did not resolve to a commit."
+            exit 1
+          fi
+
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$object_sha" >> "$GITHUB_OUTPUT"
+          echo "Validated every-app/open-seo $RELEASE_TAG at $object_sha."
+
+      - name: Checkout official release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: every-app/open-seo
+          ref: ${{ steps.release.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build self-host Workers
+        run: |
+          pnpm build:report-widgets
+          pnpm exec vite build --mode selfhost
+          pnpm exec tsc --noEmit
+
+      - name: Plan and check existing resources
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          DATAFORSEO_API_KEY: ${{ secrets.DATAFORSEO_API_KEY }}
+          APPLY: ${{ inputs.apply }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID DATAFORSEO_API_KEY OPENSEO_TELEMETRY_DISABLED; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Configure the GitHub Actions secret or variable $name before deploying."
+              exit 1
+            fi
+          done
+          if [[ ! "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            echo "::error::CLOUDFLARE_ACCOUNT_ID must be a 32-character Cloudflare account ID."
+            exit 1
+          fi
+
+          api_get() {
+            curl --fail --silent --show-error --retry 2 --retry-all-errors \
+              -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4$1"
+          }
+          expect_resource() {
+            local response=$1
+            local expected=$2
+            local kind=$3
+            if ! jq -e --arg expected "$expected" '
+              def entries:
+                if (.result | type) == "array" then .result
+                elif (.result.buckets | type) == "array" then .result.buckets
+                else [] end;
+              .success == true and any(entries[]?; .id == $expected or .name == $expected or .title == $expected)
+            ' <<<"$response" >/dev/null; then
+              echo "::error::Could not verify existing Cloudflare $kind '$expected'; refusing to deploy."
+              exit 1
+            fi
+          }
+          verify_existing_resources() {
+            local workers d1 kv r2
+            workers=$(api_get "/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts")
+            d1=$(api_get "/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?name=open-seo-db-selfhost&per_page=10")
+            kv=$(api_get "/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces?per_page=1000")
+            r2=$(api_get "/accounts/$CLOUDFLARE_ACCOUNT_ID/r2/buckets?per_page=1000")
+            expect_resource "$workers" alchemy-state-store "Alchemy state store Worker"
+            expect_resource "$workers" open-seo-selfhost "app Worker"
+            expect_resource "$workers" open-seo-selfhost-audit "audit Worker"
+            expect_resource "$d1" open-seo-db-selfhost "D1 database"
+            expect_resource "$kv" open-seo-kv-selfhost "KV namespace"
+            expect_resource "$kv" open-seo-oauth-kv-selfhost "OAuth KV namespace"
+            expect_resource "$r2" open-seo-r2-selfhost "R2 bucket"
+          }
+
+          verify_existing_resources
+
+          plan_file="$RUNNER_TEMP/selfhost-plan.txt"
+          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --dry-run --no-input | tee "$plan_file"
+          if grep -Eq '^[[:space:]]*(\+|±|-)[[:space:]]' "$plan_file"; then
+            echo "::error::Plan includes a create, replacement, or deletion. Nothing was applied; review the plan and existing Alchemy state."
+            exit 1
+          fi
+
+          {
+            echo "## Self-host plan: $RELEASE_TAG"
+            echo
+            echo 'The plan contains only updates or no changes; no resources were created, replaced, or deleted.'
+            echo
+            echo '```text'
+            cat "$plan_file"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$APPLY" != true ]]; then
+            echo "Plan passed. This dispatch was plan-only; no Cloudflare resources changed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          pnpm alchemy deploy deploy/alchemy/alchemy.run.ts --stage selfhost --yes --no-input
+          verify_existing_resources
+
+          url=https://open-seo-selfhost.baohao2000.workers.dev
+          status=$(curl --silent --show-error --location --max-redirs 5 \
+            --output /dev/null --write-out '%{http_code}' --max-time 30 "$url")
+          if [[ ! "$status" =~ ^[23][0-9][0-9]$ ]]; then
+            echo "::error::Post-deploy URL check failed with HTTP $status."
+            exit 1
+          fi
+          echo "Verified $url returned HTTP $status and existing Cloudflare resources remain present." >> "$GITHUB_STEP_SUMMARY"
